@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────
 # Qwen3-ASR Server - Background startup script
+# 适用于 Windows/WSL2 + NVIDIA GPU (CUDA)
 # ──────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -29,7 +30,7 @@ error() { echo -e "${RED}[ERROR]${NC} $*"; }
 # ─── Check virtual environment ──────────────────────────────────────
 if [ ! -d "$VENV_DIR" ]; then
     error "Virtual environment not found at $VENV_DIR"
-    info "Create it with: python3 -m venv $VENV_DIR && $PYTHON -m pip install -r requirements.txt"
+    info "Run setup first: bash setup_wsl2.sh"
     exit 1
 fi
 
@@ -106,7 +107,7 @@ fi
 
 # ─── Start server ───────────────────────────────────────────────────
 LOG_FILE="$LOG_DIR/asr_server_$(date +%Y%m%d).log"
-info "Starting Qwen3-ASR Server..."
+info "Starting Qwen3-ASR Server (PyTorch CUDA)..."
 info "  Host: $HOST"
 info "  Port: $PORT"
 info "  Log:  $LOG_FILE"
@@ -121,7 +122,7 @@ SERVER_PID=$!
 echo "$SERVER_PID" > "$PID_FILE"
 
 # Wait briefly to verify it started
-sleep 2
+sleep 3
 if kill -0 "$SERVER_PID" 2>/dev/null; then
     info "✅ ASR server started successfully! (PID: $SERVER_PID)"
     info "   API: http://$HOST:$PORT/v1/audio/transcriptions"

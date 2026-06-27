@@ -1,13 +1,13 @@
 """
 Qwen3-ASR 本地语音识别服务
-提供 OpenAI 兼容的 API 接口，使用 MLX 加速（Apple Silicon 原生）。
+提供 OpenAI 兼容的 API 接口，使用 PyTorch + CUDA 加速（Windows/WSL2 + NVIDIA GPU）。
 
 支持模型:
-    - Qwen3-ASR-1.7B (8-bit, MLX 量化)
+    - Qwen3-ASR-1.7B (PyTorch, fp16/bf16)
 
 用法:
     python asr_server.py
-    python asr_server.py --port 8000
+    python asr_server.py --port 8000 --dtype float16
     # 或使用 run.sh 后台运行
     ./run.sh start
 """
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Optional, List
 
 import numpy as np
+import torch
 
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
@@ -58,17 +59,19 @@ DEFAULT_MODEL = "Qwen3-ASR-1.7B"
 
 # 支持的模型列表（本地目录名 -> HuggingFace 模型名）
 SUPPORTED_MODELS = {
-    "Qwen3-ASR-1.7B": "mlx-community/Qwen3-ASR-1.7B-8bit",
+    "Qwen3-ASR-1.7B": "Qwen/Qwen3-ASR-1.7B",
 }
 
 # ============================================================
 # FastAPI 应用
 # ============================================================
 
-app = FastAPI(title="Qwen3-ASR Server", version="3.0.0")
+app = FastAPI(title="Qwen3-ASR Server", version="4.0.0")
 
-# 全局模型实例缓存（模型名 -> (model, generate_fn)）
+# 全局模型实例缓存
 _model_cache = {}
+# 全局 dtype 配置
+_dtype = torch.bfloat16
 
 
 def resolve_model_path(model_name: str) -> str:
@@ -79,37 +82,29 @@ def resolve_model_path(model_name: str) -> str:
     return SUPPORTED_MODELS.get(model_name, model_name)
 
 
-def _configure_mlx_memory():
-    """Configure MLX Metal memory for optimal GPU utilization."""
-    import mlx.core as mx
-
-    if not mx.metal.is_available():
-        return
-
-    info = mx.device_info()
-    max_rec = info["max_recommended_working_set_size"]
-    # Use 90% of recommended working set as wired limit to prevent
-    # Metal from evicting GPU buffers to system memory.
-    wired = int(max_rec * 0.9)
-    old = mx.set_wired_limit(wired)
-    logger.info(
-        f"MLX wired limit: {wired // 2**20} MB "
-        f"(was {old // 2**20} MB, max recommended {max_rec // 2**20} MB)"
-    )
+def _check_cuda() -> bool:
+    """检查 CUDA 是否可用，打印 GPU 信息"""
+    if torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(0)
+        gpu_mem = torch.cuda.get_device_properties(0).total_mem // (1024 ** 3)
+        logger.info(f"CUDA 可用: {gpu_name} ({gpu_mem} GB VRAM)")
+        return True
+    else:
+        logger.warning("CUDA 不可用，将使用 CPU 推理（速度较慢）")
+        return False
 
 
-def _warmup_model(model, generate_fn):
-    """Run a dummy inference to pre-compile Metal shaders.
+def _warmup_model(model):
+    """Run a dummy inference to pre-compile CUDA kernels.
 
-    The first MLX inference triggers Metal shader compilation which adds
-    2-5s latency. This function runs a minimal inference at load time so
+    The first PyTorch inference triggers CUDA kernel compilation which adds
+    latency. This function runs a minimal inference at load time so
     real requests don't pay that cost.
     """
-    import tempfile
-    import numpy as np
-
     tmp_path = None
     try:
+        import soundfile as sf
+
         # Generate 0.5s of silence as warmup audio
         sr = 16000
         duration = 0.5
@@ -118,19 +113,13 @@ def _warmup_model(model, generate_fn):
 
         tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
         tmp_path = tmp.name
-        # Write minimal WAV header + data
-        import wave
-        with wave.open(tmp_path, "w") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            wf.writeframes((silence * 32767).astype(np.int16).tobytes())
+        sf.write(tmp_path, silence, sr)
 
         start = time.time()
-        result = generate_fn(model, audio=tmp_path)
+        result = model.transcribe(audio=tmp_path)
         elapsed = time.time() - start
 
-        logger.info(f"🔥 Warmup 完成 ({elapsed:.2f}s) — Metal shader 已预编译")
+        logger.info(f"🔥 Warmup 完成 ({elapsed:.2f}s) — CUDA kernel 已预编译")
     except Exception as e:
         logger.warning(f"Warmup 失败（不影响正常使用）: {e}")
     finally:
@@ -139,8 +128,8 @@ def _warmup_model(model, generate_fn):
 
 
 def load_model(model_name: str = None):
-    """加载 Qwen3-ASR 模型（MLX 加速，带缓存）"""
-    global _model_cache
+    """加载 Qwen3-ASR 模型（PyTorch CUDA 加速，带缓存）"""
+    global _model_cache, _dtype
 
     if model_name is None:
         model_name = DEFAULT_MODEL
@@ -152,23 +141,27 @@ def load_model(model_name: str = None):
     logger.info(f"正在加载模型: {model_name} ({model_path}) ...")
 
     try:
-        from mlx_audio.stt.utils import load_model as mlx_load_model
-        from mlx_audio.stt.generate import generate_transcription
+        from qwen_asr import Qwen3ASRModel
 
-        # Configure MLX memory for optimal GPU utilization
-        _configure_mlx_memory()
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-        model = mlx_load_model(model_path)
-        _model_cache[model_name] = (model, generate_transcription)
-        logger.info(f"✅ 模型 {model_name} 加载成功 (MLX 加速)!")
+        model = Qwen3ASRModel.from_pretrained(
+            model_path,
+            dtype=_dtype,
+            device_map=device,
+            max_inference_batch_size=32,
+            max_new_tokens=256,
+        )
+        _model_cache[model_name] = model
+        logger.info(f"✅ 模型 {model_name} 加载成功 (PyTorch CUDA)!")
 
-        # Pre-compile Metal shaders so first real request is fast
-        _warmup_model(model, generate_transcription)
+        # Pre-compile CUDA kernels so first real request is fast
+        _warmup_model(model)
 
-        return (model, generate_transcription)
+        return model
 
     except ImportError:
-        logger.error("❌ 未安装 mlx-audio，请运行: pip install mlx-audio")
+        logger.error("❌ 未安装 qwen-asr，请运行: pip install qwen-asr")
         raise
     except Exception as e:
         logger.error(f"❌ 模型加载失败: {e}")
@@ -183,30 +176,6 @@ def _get_audio_duration(audio_path: str) -> float:
         return info.duration
     except Exception:
         return 0.0
-
-
-def _compute_prefill_step_size(duration_sec: float) -> int:
-    """Dynamically compute prefill_step_size based on audio duration.
-
-    Audio token rate: ~13 tokens/sec (100 frames/sec, chunk_size=100, ~13
-    tokens/chunk after Conv2d 3x stride-2).
-
-    Strategy: set step size to ~50% of total prompt tokens, clamped between
-    4096 and 16384. This reduces prefill iterations:
-      - 1min  (780 tok)  → 4096, 1 iter
-      - 5min  (3900 tok) → 4096, 1 iter
-      - 10min (7800 tok) → 4096, 2 iters
-      - 30min (23400)    → 11700, 2 iters
-      - 1h    (46800)    → 16384, 3 iters
-      - 2h    (93600)    → 16384, 6 iters
-
-    KV cache at 2h ≈ 5GB + 1.7GB weights = 6.7GB, well within 25.5GB limit.
-    """
-    tokens_per_sec = 13.0
-    estimated_tokens = int(duration_sec * tokens_per_sec)
-    # 50% of prompt tokens, clamped to [4096, 16384]
-    step = max(4096, min(estimated_tokens // 2, 16384))
-    return step
 
 
 # ============================================================
@@ -283,34 +252,25 @@ def _dedup_overlap(prev_text: str, curr_text: str, overlap_sec: float) -> str:
     if not prev_text or not curr_text:
         return curr_text
 
-    # 重叠越长，比较的字符越多；按 overlap 估算可能重复的字符数
-    # 日语约 3-5 字符/秒，取保守值 5 字符/秒
-    max_dup_chars = int(overlap_sec * 5) + 20  # 额外 20 字符容错
+    max_dup_chars = int(overlap_sec * 5) + 20
     tail = prev_text[-max_dup_chars:] if len(prev_text) > max_dup_chars else prev_text
     head = curr_text[:max_dup_chars] if len(curr_text) > max_dup_chars else curr_text
 
-    # 从长到短尝试匹配尾部/头部
     for length in range(min(len(tail), len(head)), 0, -1):
         if tail[-length:] == head[:length]:
-            # 找到重叠，去掉 curr_text 开头的重复部分
             return curr_text[length:]
 
     return curr_text
 
 
 def transcribe_audio(model_name: str, audio_path: str) -> dict:
-    """使用 MLX 转录音频"""
-    model, generate_fn = load_model(model_name)
+    """使用 PyTorch CUDA 转录音频"""
+    model = load_model(model_name)
     logger.info(f"正在转录: {audio_path}")
 
-    # Dynamically adjust prefill_step_size based on audio duration
     duration_sec = _get_audio_duration(audio_path)
-    prefill_step_size = _compute_prefill_step_size(duration_sec)
     if duration_sec > 0:
-        logger.info(
-            f"音频时长: {duration_sec:.1f}s, "
-            f"prefill_step_size: {prefill_step_size}"
-        )
+        logger.info(f"音频时长: {duration_sec:.1f}s")
 
     start_time = time.time()
 
@@ -330,15 +290,10 @@ def transcribe_audio(model_name: str, audio_path: str) -> dict:
                     f"转录分块 {chunk['index']+1}/{len(chunks)}: "
                     f"{chunk['start_sec']:.1f}s - {chunk['end_sec']:.1f}s"
                 )
-                chunk_prefill = _compute_prefill_step_size(
-                    chunk['end_sec'] - chunk['start_sec']
-                )
-                result = generate_fn(
-                    model, audio=chunk['path'], prefill_step_size=chunk_prefill
-                )
-                chunk_text = result.text if hasattr(result, 'text') else str(result)
-                if hasattr(result, 'language') and result.language != "unknown":
-                    language = result.language
+                results = model.transcribe(audio=chunk['path'])
+                chunk_text = results[0].text if results else ""
+                if results and hasattr(results[0], 'language'):
+                    language = results[0].language
 
                 # 去除与前一块重叠区域的重复文本
                 if texts:
@@ -365,14 +320,11 @@ def transcribe_audio(model_name: str, audio_path: str) -> dict:
         return {"text": text, "language": language, "duration": elapsed}
 
     # ── 短音频：直接转录 ────────────────────────────────────────
-    result = generate_fn(
-        model, audio=audio_path, prefill_step_size=prefill_step_size
-    )
+    results = model.transcribe(audio=audio_path)
     elapsed = time.time() - start_time
 
-    # 提取文本和语言
-    text = result.text if hasattr(result, 'text') else str(result)
-    language = result.language if hasattr(result, 'language') else "unknown"
+    text = results[0].text if results else ""
+    language = results[0].language if hasattr(results[0], 'language') else "unknown"
 
     logger.info(f"识别完成 [{language}] ({elapsed:.2f}s): {text[:100]}...")
     return {"text": text, "language": language, "duration": elapsed}
@@ -495,7 +447,7 @@ async def chat_completions(request: Request):
 async def audio_transcriptions(
     file: UploadFile = File(...),
     model: str = DEFAULT_MODEL,
-    language: Optional[str] = None,  # API 兼容参数，暂未使用
+    language: Optional[str] = None,
 ):
     """
     兼容 OpenAI Audio Transcriptions API（Whisper 风格）。
@@ -539,15 +491,28 @@ async def load_model_endpoint(request: Request):
         load_model(model_name)
         return {"status": "ok", "message": f"Model {model_name} loaded successfully"}
     except Exception as e:
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(e)},
+        )
 
 
 @app.get("/health")
 async def health():
     """健康检查"""
+    gpu_info = {}
+    if torch.cuda.is_available():
+        gpu_info = {
+            "gpu": torch.cuda.get_device_name(0),
+            "vram_total_gb": torch.cuda.get_device_properties(0).total_mem // (1024 ** 3),
+            "vram_allocated_gb": torch.cuda.memory_allocated(0) // (1024 ** 3),
+            "vram_reserved_gb": torch.cuda.memory_reserved(0) // (1024 ** 3),
+        }
     return {
         "status": "ok",
-        "engine": "mlx",
+        "engine": "pytorch-cuda",
+        "backend": "qwen-asr",
+        "gpu": gpu_info,
         "models": {name: name in _model_cache for name in SUPPORTED_MODELS},
     }
 
@@ -559,27 +524,57 @@ async def health():
 def update_server_json(host: str, port: int, model_name: str = DEFAULT_MODEL):
     """更新 server.json 配置"""
     config = {
-        "software": "Qwen3-ASR Server (MLX)",
+        "software": "Qwen3-ASR Server (PyTorch CUDA)",
         "host": f"http://127.0.0.1:{port}",
         "api_key": "sk-qwen3-asr-local",
         "model": SUPPORTED_MODELS.get(model_name, model_name),
         "models": list(SUPPORTED_MODELS.values()),
     }
-    SERVER_CONFIG_PATH.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+    SERVER_CONFIG_PATH.write_text(
+        json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    )
     logger.info(f"已更新 server.json: {config['host']}")
 
 
 def main():
-    global DEFAULT_MODEL
-    parser = argparse.ArgumentParser(description="Qwen3-ASR 本地语音识别服务 (MLX)")
-    parser.add_argument("--host", default="127.0.0.1", help="监听地址 (默认: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="监听端口 (默认: 8000)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"默认模型 (默认: {DEFAULT_MODEL})")
-    parser.add_argument("--preload", action="store_true", help="启动时预加载默认模型")
+    global DEFAULT_MODEL, _dtype
+
+    parser = argparse.ArgumentParser(
+        description="Qwen3-ASR 本地语音识别服务 (PyTorch CUDA)"
+    )
+    parser.add_argument(
+        "--host", default="127.0.0.1", help="监听地址 (默认: 127.0.0.1)"
+    )
+    parser.add_argument(
+        "--port", type=int, default=8000, help="监听端口 (默认: 8000)"
+    )
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help=f"默认模型 (默认: {DEFAULT_MODEL})"
+    )
+    parser.add_argument(
+        "--dtype",
+        default="bfloat16",
+        choices=["float16", "bfloat16", "float32"],
+        help="模型精度 (默认: bfloat16)。bfloat16 推荐用于 Ampere 及以上 GPU",
+    )
+    parser.add_argument(
+        "--preload", action="store_true", help="启动时预加载默认模型"
+    )
     args = parser.parse_args()
+
+    # 设置 dtype
+    dtype_map = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+    _dtype = dtype_map[args.dtype]
 
     DEFAULT_MODEL = args.model
     update_server_json(args.host, args.port, args.model)
+
+    # 检查 CUDA
+    _check_cuda()
 
     if args.preload:
         try:
@@ -588,9 +583,10 @@ def main():
             logger.warning(f"预加载模型失败: {e}")
             logger.info("服务仍将启动，模型将在首次请求时加载")
 
-    logger.info(f"🚀 Qwen3-ASR Server 启动中 (MLX 加速)...")
+    logger.info(f"🚀 Qwen3-ASR Server 启动中 (PyTorch CUDA)...")
     logger.info(f"   地址: http://{args.host}:{args.port}")
     logger.info(f"   默认模型: {args.model}")
+    logger.info(f"   精度: {args.dtype}")
     logger.info(f"   可用模型: {', '.join(SUPPORTED_MODELS.keys())}")
     logger.info(f"   模型目录: {MODELS_DIR}")
     logger.info(f"   日志文件: {LOG_FILE}")
